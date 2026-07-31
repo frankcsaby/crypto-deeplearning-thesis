@@ -1,54 +1,66 @@
 import yfinance as yf
-import numpy as np
 import pandas as pd
-from sklearn.preprocessing import StandardScaler
+import numpy as np
 import torch
+from sklearn.preprocessing import StandardScaler
+import os
+import warnings
+warnings.filterwarnings("ignore")
 
-def fetch_and_prepare_data(ticker="BTC-USD", seq_length=30):
-    print(f"[{ticker}] Adatbázis letöltése és stacionárius transzformációja...")
-    
-    df = yf.download(ticker, start="2014-01-01", progress=False)
-    if df.empty: return None, None, None, None
+def fetch_and_prepare_data(ticker, csv_path="data.csv", is_pretraining=False, seq_len=30):
+    """
+    Downloads data from Yahoo Finance, calculates technical indicators,
+    and converts them into PyTorch tensors for the Transformer.
+    """
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    full_csv_path = os.path.join(base_dir, csv_path)
 
-    # Logaritmic income
+    if os.path.exists(full_csv_path):
+        df = pd.read_csv(full_csv_path, index_col=0, parse_dates=True)
+    else:
+        df = yf.download(ticker, start="2014-01-01", progress=False)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.droplevel(1)
+        df.to_csv(full_csv_path)
+
     df['Log_Ret'] = np.log(df['Close'] / df['Close'].shift(1))
     
-    # RSI
-    delta = df['Close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    df['RSI'] = 100 - (100 / (1 + (gain / loss)))
+    df['Volatility_14'] = df['Log_Ret'].rolling(window=14).std()
+    df['SMA_14'] = df['Close'].rolling(window=14).mean() / df['Close'] - 1
+    df['SMA_50'] = df['Close'].rolling(window=50).mean() / df['Close'] - 1
     
-    # Garman-Klass volatility
-    log_hl = np.log(df['High'] / df['Low'])**2
-    log_co = np.log(df['Close'] / df['Open'])**2
-    df['Volat'] = np.sqrt(0.5 * log_hl - (2 * np.log(2) - 1) * log_co)
+    df['High_Low'] = (df['High'] - df['Low']) / df['Close']
+    df['Close_Open'] = (df['Close'] - df['Open']) / df['Close']
+    
+    df['Mom_3'] = df['Close'] / df['Close'].shift(3) - 1
+    df['Mom_7'] = df['Close'] / df['Close'].shift(7) - 1
+    
     df['Vol_Change'] = df['Volume'].pct_change()
 
-    # MACD normalization
-    ema12 = df['Close'].ewm(span=12, adjust=False).mean()
-    ema26 = df['Close'].ewm(span=26, adjust=False).mean()
-    df['MACD_Norm'] = (ema12 - ema26) / df['Close']
+    df['Target'] = df['Log_Ret'].shift(-1)
 
-    # distance to the 50 days moving price (instead of closing price !)
-    ema50 = df['Close'].ewm(span=50, adjust=False).mean()
-    df['EMA_50_Dist'] = (df['Close'] - ema50) / ema50
+    feature_names = [
+        'Log_Ret', 'Volatility_14', 'SMA_14', 'SMA_50', 
+        'High_Low', 'Close_Open', 'Mom_3', 'Mom_7', 'Vol_Change'
+    ]
 
-    # Bollinger Bands width
-    rolling_std = df['Close'].rolling(window=20).std()
-    rolling_mean = df['Close'].rolling(window=20).mean()
-    df['BB_Width'] = (rolling_std * 4) / rolling_mean
-
-    df.dropna(inplace=True)
-    last_close_price = df['Close'].iloc[-1].item()
-
-    features = ['Log_Ret', 'RSI', 'Volat', 'Vol_Change', 'MACD_Norm', 'EMA_50_Dist', 'BB_Width']
-    data_vals = df[features].values
+    df.replace([np.inf, -np.inf], np.nan, inplace=True)
+    df = df.dropna(subset=feature_names)
     
-    scaler = StandardScaler()
-    scaled_data = scaler.fit_transform(data_vals)
+    last_close = float(df['Close'].iloc[-1])
 
-    X = np.array([scaled_data[i:(i + seq_length)] for i in range(len(scaled_data) - seq_length)])
-    y = np.array([scaled_data[i + seq_length, 0] for i in range(len(scaled_data) - seq_length)]).reshape(-1, 1)
-        
-    return torch.tensor(X, dtype=torch.float32), torch.tensor(y, dtype=torch.float32), scaler, last_close_price
+    features = df[feature_names].values
+    targets = df['Target'].fillna(0.0).values
+
+    scaler = StandardScaler()
+    features_scaled = scaler.fit_transform(features)
+
+    X, y = [], []
+    for i in range(len(features_scaled) - seq_len + 1):
+        X.append(features_scaled[i : i + seq_len])
+        y.append(targets[i + seq_len - 1])
+
+    X = torch.tensor(np.array(X), dtype=torch.float32)
+    y = torch.tensor(np.array(y), dtype=torch.float32).unsqueeze(1)
+
+    return X, y, scaler, last_close, feature_names

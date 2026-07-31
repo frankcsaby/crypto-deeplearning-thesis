@@ -1,110 +1,174 @@
 import torch
 import os
 import numpy as np
-import matplotlib
-matplotlib.use('Agg') 
+import pandas as pd
 import matplotlib.pyplot as plt
-from sklearn.metrics import mean_squared_error, mean_absolute_error
+from statsmodels.tsa.arima.model import ARIMA
+from scipy import stats
+import shap 
 from model import GPTStyleTimeSeriesDecoder
 from data_prep import fetch_and_prepare_data
+import warnings
+warnings.filterwarnings("ignore")
 
-def calculate_max_drawdown(cumulative_returns):
-    """Max Drawdown"""
-    running_max = np.maximum.accumulate(cumulative_returns)
-    drawdowns = (cumulative_returns - running_max) / running_max
-    return np.min(drawdowns) * 100
+def diebold_mariano_test(real, pred_1, pred_2):
+    """Diebold-Mariano test for statistical significance."""
+    e1 = (real - pred_1)**2
+    e2 = (real - pred_2)**2
+    d = e1 - e2
+    stat = np.mean(d) / (np.sqrt(np.var(d, ddof=1) / len(d)) + 1e-9)
+    p_val = 2 * (1 - stats.norm.cdf(abs(stat)))
+    return stat, p_val
 
-def predict_future(ticker="BTC-USD"):
-    SEQ_LENGTH = 30
-    INPUT_DIM = 7
-    MC_SAMPLES = 50 
+def calculate_drawdown(returns):
+    """Calculates percentage drawdown from the running maximum based on cumulative returns."""
+    cum_returns = np.exp(np.cumsum(returns))
+    running_max = np.maximum.accumulate(cum_returns)
+    drawdown = (cum_returns / running_max) - 1.0
+    return drawdown * 100
+
+def calculate_rolling_sharpe(returns, window=30):
+    """Calculates the rolling Sharpe ratio (annualized using 365 days)."""
+    rets_series = pd.Series(returns)
+    rolling_mean = rets_series.rolling(window).mean()
+    rolling_std = rets_series.rolling(window).std()
+    rolling_sharpe = (rolling_mean) / (rolling_std + 1e-9) * np.sqrt(365)
+    return rolling_sharpe
+
+def predict_and_explain():
+    SEEDS = [42, 100, 2026]
+    INPUT_DIM = 9
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if torch.cuda.is_available(): device = torch.device("cuda")
     
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    model_path = os.path.join(base_dir, "saved_models", f"transformer_{ticker}.pth")
+    results_dir = os.path.join(base_dir, "results")
+    os.makedirs(results_dir, exist_ok=True)
     
-    X, y, scaler, last_close_price = fetch_and_prepare_data(ticker=ticker, seq_length=SEQ_LENGTH)
-    if X is None or not os.path.exists(model_path): return
-
-    model = GPTStyleTimeSeriesDecoder(input_dim=INPUT_DIM).to(device)
-    model.load_state_dict(torch.load(model_path, weights_only=True))
+    X, y, scaler, _, feature_names = fetch_and_prepare_data("BTC-USD", csv_path="btc.csv")
     
-    model.eval()
+    train_rets = y[:-100].numpy().flatten()
+    test_rets = y[-100:].numpy().flatten()
     test_X = X[-100:].to(device)
-    with torch.no_grad():
-        with torch.cuda.amp.autocast():
-            preds_scaled = model(test_X).cpu().numpy().flatten()
+
+    all_preds = []
+    models = []
+    for seed in SEEDS:
+        model = GPTStyleTimeSeriesDecoder(input_dim=INPUT_DIM).to(device)
+        model_path = os.path.join(base_dir, "saved_models", f"transformer_BTC_seed_{seed}.pth")
         
-    dummy_p, dummy_r = np.zeros((100, 7)), np.zeros((100, 7))
-    dummy_p[:, 0] = preds_scaled
-    dummy_r[:, 0] = y[-100:].numpy().flatten()
-    
-    pred_returns = scaler.inverse_transform(dummy_p)[:, 0]
-    real_returns = scaler.inverse_transform(dummy_r)[:, 0]
+        if not os.path.exists(model_path):
+            print(f"Warning: {model_path} not found. Run training first.")
+            return
+            
+        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+        model.eval()
+        models.append(model)
+        with torch.no_grad():
+            all_preds.append(model(test_X, return_full_sequence=False).cpu().numpy().flatten())
+            
+    ensemble_preds = np.mean(all_preds, axis=0)
 
-    signals = np.sign(pred_returns)
-    strategy_returns = signals * real_returns
-    
-    # Regression metrics
-    rmse = np.sqrt(mean_squared_error(real_returns, pred_returns))
-    mae = mean_absolute_error(real_returns, pred_returns)
-    
-    # Hit Rate
-    hit_rate = np.mean(signals == np.sign(real_returns)) * 100
-    
-    # Sharpe Ratio
-    sharpe_ratio = np.sqrt(365) * (np.mean(strategy_returns) / (np.std(strategy_returns) + 1e-9))
-    
-    cum_strategy = np.exp(np.cumsum(strategy_returns))
-    cum_market = np.exp(np.cumsum(real_returns))
-    
-    max_dd_ai = calculate_max_drawdown(cum_strategy)
-    max_dd_market = calculate_max_drawdown(cum_market)
+    print("ARIMA baseline")
+    arima_preds = []
+    hist = list(train_rets)
+    for t in range(len(test_rets)):
+        fit = ARIMA(hist, order=(2,0,2)).fit()
+        arima_preds.append(fit.forecast(steps=1)[0])
+        hist.append(test_rets[t])
+    arima_preds = np.array(arima_preds)
 
-    print(f"\n📊 --- {ticker} AKADÉMIAI MODELL KIÉRTÉKELÉS (Utolsó 100 nap) ---")
-    print(f"Statisztikai Hibák:  RMSE: {rmse:.4f} | MAE: {mae:.4f}")
-    print(f"Prediktív Pontosság: Hit Rate (Irány): {hit_rate:.2f}%")
-    print(f"Kockázati Mutatók:   AI Sharpe Ratio: {sharpe_ratio:.2f}")
-    print(f"Max Veszteség (DD):  AI: {max_dd_ai:.2f}% | Piac: {max_dd_market:.2f}%")
-    print(f"Összesített Profit:  AI: {(cum_strategy[-1] - 1)*100:.2f}% | Piac: {(cum_market[-1] - 1)*100:.2f}%")
+    dm_stat, p_val = diebold_mariano_test(test_rets, arima_preds, ensemble_preds)
+    print(f"\nDiebold-Mariano Test: Stat: {dm_stat:.3f}, p-value: {p_val:.4f}")
+    
+    ai_signals = np.where(ensemble_preds > 0, 1, -1)
+    arima_signals = np.where(arima_preds > 0, 1, -1)
+    
+    ai_strategy_returns = ai_signals * test_rets
+    arima_strategy_returns = arima_signals * test_rets
 
-    # Tudományos ábrázolás mentése
-    plt.figure(figsize=(10, 5))
-    plt.plot(cum_market, label="Piac (Buy & Hold)", color="#7f8c8d", linestyle="--", alpha=0.8)
-    plt.plot(cum_strategy, label=f"Transformer (Sharpe: {sharpe_ratio:.2f})", color="#27ae60", linewidth=2)
-    plt.fill_between(range(100), cum_market, cum_strategy, where=(cum_strategy > cum_market), color='#2ecc71', alpha=0.2)
-    plt.title(f"{ticker} Out-of-Sample Performance")
-    plt.ylabel("Cumulative Income Multiplier")
-    plt.xlabel("Days")
+    actual_cumulative = np.exp(np.cumsum(test_rets))
+    plt.figure(figsize=(12, 6))
+    plt.plot(actual_cumulative, label='Actual Price', color='black', linewidth=2)
+    plt.plot(np.exp(np.cumsum(ensemble_preds)), label='AI Prediction', color='blue', linestyle='--')
+    plt.plot(np.exp(np.cumsum(arima_preds)), label='ARIMA Prediction', color='red', linestyle='-.')
+    plt.title('Predicted vs Actual Price (Last 100 Days)')
+    plt.xlabel('Days')
+    plt.ylabel('Cumulative Return (Base = 1.0)')
     plt.legend()
     plt.grid(True, alpha=0.3)
-    res_dir = os.path.join(base_dir, "results")
-    plt.savefig(os.path.join(res_dir, f"academic_backtest_{ticker}.png"))
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, "prediction_vs_actual.png"))
     plt.close()
 
-    # Monte Carlo stochaistic inference (tomorrow)
-    last_window = X[-1].unsqueeze(0).to(device)
-    model.train()
+    plt.figure(figsize=(12, 6))
+    plt.plot(actual_cumulative, label='Buy & Hold', color='black', linewidth=2)
+    plt.plot(np.exp(np.cumsum(ai_strategy_returns)), label='AI Trading Strategy', color='green', linewidth=2)
+    plt.plot(np.exp(np.cumsum(arima_strategy_returns)), label='ARIMA Trading Strategy', color='orange', linewidth=2)
+    plt.title('Strategy Backtest Performance (100 Days)')
+    plt.xlabel('Days')
+    plt.ylabel('Portfolio Value (Base = 1.0)')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, "strategy_backtest.png"))
+    plt.close()
+
+    bh_drawdown = calculate_drawdown(test_rets)
+    ai_drawdown = calculate_drawdown(ai_strategy_returns)
+    arima_drawdown = calculate_drawdown(arima_strategy_returns)
+
+    plt.figure(figsize=(12, 5))
+    plt.fill_between(range(len(bh_drawdown)), bh_drawdown, 0, color='black', alpha=0.2, label='Buy & Hold')
+    plt.plot(ai_drawdown, label='AI Strategy Drawdown', color='green', linewidth=1.5)
+    plt.plot(arima_drawdown, label='ARIMA Strategy Drawdown', color='orange', linewidth=1.5)
+    plt.title('Portfolio Drawdown')
+    plt.xlabel('Days')
+    plt.ylabel('Drawdown (%)')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, "drawdown_chart.png"))
+    plt.close()
+
+    bh_sharpe = calculate_rolling_sharpe(test_rets, window=20)
+    ai_sharpe = calculate_rolling_sharpe(ai_strategy_returns, window=20)
+    arima_sharpe = calculate_rolling_sharpe(arima_strategy_returns, window=20)
+
+    plt.figure(figsize=(12, 5))
+    plt.plot(bh_sharpe, label='Buy & Hold Sharpe', color='black', linestyle=':')
+    plt.plot(ai_sharpe, label='AI Strategy Sharpe', color='green', linewidth=2)
+    plt.plot(arima_sharpe, label='ARIMA Strategy Sharpe', color='orange', linewidth=2)
+    plt.axhline(0, color='red', linestyle='--', alpha=0.5)
+    plt.title('Risk-Adjusted Performance (20-Day Rolling Sharpe Ratio)')
+    plt.xlabel('Days (Starts at day 20)')
+    plt.ylabel('Sharpe Ratio')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, "rolling_sharpe.png"))
+    plt.close()
+
+    background_data = X[-200:-100].to(device)
+    explainer = shap.DeepExplainer(models[0], background_data)
+    shap_values = explainer.shap_values(test_X, check_additivity=False)
     
-    mc_predictions = []
-    with torch.no_grad():
-        with torch.cuda.amp.autocast():
-            for _ in range(MC_SAMPLES):
-                pred_sc = model(last_window).cpu().numpy()[0, 0]
-                dummy_t = np.zeros((1, 7))
-                dummy_t[0, 0] = pred_sc
-                tom_ret = scaler.inverse_transform(dummy_t)[0, 0]
-                implied_price = last_close_price * np.exp(tom_ret)
-                mc_predictions.append(implied_price)
-
-    mc_predictions = np.array(mc_predictions)
-    mean_pred = np.mean(mc_predictions)
-    lower_bound = np.percentile(mc_predictions, 2.5)
-    upper_bound = np.percentile(mc_predictions, 97.5)
-
-    print(f"\n--- {ticker} QUANTITIVE PREDICTION ---")
-    print(f"Current closing: ${last_close_price:.2f}")
-    print(f"Expected Value:    ${mean_pred:.2f} (95% CI: [${lower_bound:.2f} - ${upper_bound:.2f}])\n")
+    if isinstance(shap_values, list):
+        shap_values = shap_values[0]
+        
+    shap_vals_sq = np.squeeze(shap_values)
+    axes_to_mean = tuple(range(shap_vals_sq.ndim - 1))
+    avg_shap_values = np.abs(shap_vals_sq).mean(axis=axes_to_mean)
+    
+    plt.figure(figsize=(10, 6))
+    plt.barh(feature_names, avg_shap_values, color='#3498db')
+    plt.title("SHAP Feature Importance")
+    plt.xlabel("Mean Absolute SHAP Value (Impact)")
+    plt.tight_layout()
+    plt.savefig(os.path.join(results_dir, "shap_importance.png"))
+    plt.close()
+    
+    print("Successfully saved the charts in the results folder.")
 
 if __name__ == "__main__":
-    predict_future()
+    predict_and_explain()
