@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 from statsmodels.tsa.arima.model import ARIMA
 from scipy import stats
 import shap 
+import config
 from model import GPTStyleTimeSeriesDecoder
 from data_prep import fetch_and_prepare_data
 import warnings
@@ -35,27 +36,42 @@ def calculate_rolling_sharpe(returns, window=30):
     rolling_sharpe = (rolling_mean) / (rolling_std + 1e-9) * np.sqrt(365)
     return rolling_sharpe
 
+def signal_from_prediction(preds, threshold):
+    """Converts predicted returns into trading signals (BUY/SELL/HOLD positions)."""
+    return np.where(preds > threshold, 1.0, np.where(preds < -threshold, -1.0, 0.0))
+
+def apply_strategy(signals, returns, fee):
+    """Strategy returns: signal-scaled returns minus transaction costs on position changes."""
+    position_changes = np.abs(np.diff(np.concatenate([[0.0], signals])))
+    return signals * returns - fee * position_changes
+
+def save_metrics(metrics, path):
+    with open(path, "w") as f:
+        for key, value in metrics.items():
+            f.write(f"{key}: {value}\n")
+
 def predict_and_explain():
-    SEEDS = [42, 100, 2026]
-    INPUT_DIM = 9
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    if torch.cuda.is_available(): device = torch.device("cuda")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
     
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    results_dir = os.path.join(base_dir, "results")
+    results_dir = os.path.join(base_dir, config.RESULTS_DIR)
     os.makedirs(results_dir, exist_ok=True)
     
-    X, y, scaler, _, feature_names = fetch_and_prepare_data("BTC-USD", csv_path="btc.csv")
+    X_train, y_train, X_test, y_test, _, _, feature_names = fetch_and_prepare_data(
+        config.TICKER, csv_path=config.BTC_CSV, seq_len=config.SEQ_LEN, test_split=config.TEST_SPLIT
+    )
     
-    train_rets = y[:-100].numpy().flatten()
-    test_rets = y[-100:].numpy().flatten()
-    test_X = X[-100:].to(device)
+    train_rets = y_train.numpy().flatten()
+    test_rets = y_test.numpy().flatten()
+    test_X = X_test.to(device)
 
     all_preds = []
     models = []
-    for seed in SEEDS:
-        model = GPTStyleTimeSeriesDecoder(input_dim=INPUT_DIM).to(device)
-        model_path = os.path.join(base_dir, "saved_models", f"transformer_BTC_seed_{seed}.pth")
+    for seed in config.SEEDS:
+        model = GPTStyleTimeSeriesDecoder(input_dim=config.INPUT_DIM).to(device)
+        model_path = os.path.join(base_dir, config.MODELS_DIR, f"transformer_BTC_seed_{seed}.pth")
         
         if not os.path.exists(model_path):
             print(f"Warning: {model_path} not found. Run training first.")
@@ -73,19 +89,22 @@ def predict_and_explain():
     arima_preds = []
     hist = list(train_rets)
     for t in range(len(test_rets)):
-        fit = ARIMA(hist, order=(2,0,2)).fit()
-        arima_preds.append(fit.forecast(steps=1)[0])
+        try:
+            fit = ARIMA(hist, order=config.ARIMA_ORDER).fit()
+            arima_preds.append(fit.forecast(steps=1)[0])
+        except Exception:
+            arima_preds.append(0.0)
         hist.append(test_rets[t])
     arima_preds = np.array(arima_preds)
 
     dm_stat, p_val = diebold_mariano_test(test_rets, arima_preds, ensemble_preds)
     print(f"\nDiebold-Mariano Test: Stat: {dm_stat:.3f}, p-value: {p_val:.4f}")
     
-    ai_signals = np.where(ensemble_preds > 0, 1, -1)
-    arima_signals = np.where(arima_preds > 0, 1, -1)
+    ai_signals = signal_from_prediction(ensemble_preds, config.SIGNAL_THRESHOLD)
+    arima_signals = signal_from_prediction(arima_preds, config.SIGNAL_THRESHOLD)
     
-    ai_strategy_returns = ai_signals * test_rets
-    arima_strategy_returns = arima_signals * test_rets
+    ai_strategy_returns = apply_strategy(ai_signals, test_rets, config.TRANSACTION_FEE)
+    arima_strategy_returns = apply_strategy(arima_signals, test_rets, config.TRANSACTION_FEE)
 
     actual_cumulative = np.exp(np.cumsum(test_rets))
     plt.figure(figsize=(12, 6))
@@ -149,7 +168,7 @@ def predict_and_explain():
     plt.savefig(os.path.join(results_dir, "rolling_sharpe.png"))
     plt.close()
 
-    background_data = X[-200:-100].to(device)
+    background_data = X_train[-100:].to(device)
     explainer = shap.DeepExplainer(models[0], background_data)
     shap_values = explainer.shap_values(test_X, check_additivity=False)
     
@@ -167,7 +186,36 @@ def predict_and_explain():
     plt.tight_layout()
     plt.savefig(os.path.join(results_dir, "shap_importance.png"))
     plt.close()
-    
+
+    bh_total = actual_cumulative[-1] - 1
+    ai_total = np.exp(np.cumsum(ai_strategy_returns))[-1] - 1
+    arima_total = np.exp(np.cumsum(arima_strategy_returns))[-1] - 1
+
+    def annualized_sharpe(rets):
+        return float(np.mean(rets) / (np.std(rets) + 1e-9) * np.sqrt(365))
+
+    def hit_rate(preds, actuals):
+        return float(np.mean(np.sign(preds) == np.sign(actuals)))
+
+    metrics = {
+        "test_days": len(test_rets),
+        "transaction_fee": config.TRANSACTION_FEE,
+        "signal_threshold": config.SIGNAL_THRESHOLD,
+        "dm_stat": round(float(dm_stat), 4),
+        "dm_p_value": round(float(p_val), 4),
+        "ai_total_return": round(float(ai_total), 4),
+        "arima_total_return": round(float(arima_total), 4),
+        "buy_and_hold_total_return": round(float(bh_total), 4),
+        "ai_annualized_sharpe": round(annualized_sharpe(ai_strategy_returns), 4),
+        "arima_annualized_sharpe": round(annualized_sharpe(arima_strategy_returns), 4),
+        "buy_and_hold_annualized_sharpe": round(annualized_sharpe(test_rets), 4),
+        "ai_hit_rate": round(hit_rate(ensemble_preds, test_rets), 4),
+        "arima_hit_rate": round(hit_rate(arima_preds, test_rets), 4),
+        "ai_max_drawdown_pct": round(float(np.min(ai_drawdown)), 4),
+        "buy_and_hold_max_drawdown_pct": round(float(np.min(bh_drawdown)), 4),
+    }
+    save_metrics(metrics, os.path.join(results_dir, "metrics.txt"))
+    print("Metrics saved to results/metrics.txt")
     print("Successfully saved the charts in the results folder.")
 
 if __name__ == "__main__":

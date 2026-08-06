@@ -1,0 +1,15 @@
+test_days: 100
+transaction_fee: 0.001
+signal_threshold: 0.002
+dm_stat: -3.0091
+dm_p_value: 0.0026
+ai_total_return: -0.2226
+arima_total_return: -0.0866
+buy_and_hold_total_return: -0.1866
+ai_annualized_sharpe: -2.8927
+arima_annualized_sharpe: -2.0459
+buy_and_hold_annualized_sharpe: -2.2456
+ai_hit_rate: 0.44
+arima_hit_rate: 0.47
+ai_max_drawdown_pct: -28.0722
+buy_and_hold_max_drawdown_pct: -28.7075

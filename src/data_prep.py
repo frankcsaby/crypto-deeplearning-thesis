@@ -7,10 +7,12 @@ import os
 import warnings
 warnings.filterwarnings("ignore")
 
-def fetch_and_prepare_data(ticker, csv_path="data.csv", is_pretraining=False, seq_len=30):
+def fetch_and_prepare_data(ticker, csv_path="data.csv", seq_len=30, test_split=100):
     """
-    Downloads data from Yahoo Finance, calculates technical indicators,
-    and converts them into PyTorch tensors for the Transformer.
+    Loads data from the local CSV cache (or Yahoo Finance if missing),
+    computes technical indicators, and converts them into PyTorch tensors
+    for the Transformer. Returns a train/test split; the scaler is fit on
+    the training portion only to avoid data leakage.
     """
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     full_csv_path = os.path.join(base_dir, csv_path)
@@ -53,7 +55,11 @@ def fetch_and_prepare_data(ticker, csv_path="data.csv", is_pretraining=False, se
     targets = df['Target'].fillna(0.0).values
 
     scaler = StandardScaler()
-    features_scaled = scaler.fit_transform(features)
+    if test_split and test_split < len(features):
+        scaler.fit(features[:-test_split])
+        features_scaled = scaler.transform(features)
+    else:
+        features_scaled = scaler.fit_transform(features)
 
     X, y = [], []
     for i in range(len(features_scaled) - seq_len + 1):
@@ -63,4 +69,8 @@ def fetch_and_prepare_data(ticker, csv_path="data.csv", is_pretraining=False, se
     X = torch.tensor(np.array(X), dtype=torch.float32)
     y = torch.tensor(np.array(y), dtype=torch.float32).unsqueeze(1)
 
-    return X, y, scaler, last_close, feature_names
+    if test_split and test_split < len(X):
+        return (X[:-test_split], y[:-test_split],
+                X[-test_split:], y[-test_split:],
+                scaler, last_close, feature_names)
+    return X, y, None, None, scaler, last_close, feature_names

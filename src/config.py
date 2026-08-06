@@ -1,0 +1,24 @@
+# Shared configuration for the whole pipeline.
+
+TICKER = "BTC-USD"
+SP500_TICKER = "^GSPC"
+
+BTC_CSV = "btc.csv"
+SP500_CSV = "sp500.csv"
+
+SEEDS = [42, 100, 2026]
+INPUT_DIM = 9
+SEQ_LEN = 30
+
+TEST_SPLIT = 100
+ARIMA_ORDER = (2, 0, 2)
+SIGNAL_THRESHOLD = 0.002
+TRANSACTION_FEE = 0.001
+
+PRETRAIN_EPOCHS = 30
+PRETRAIN_LR = 0.001
+FINETUNE_EPOCHS = 120
+FINETUNE_LR = 0.0005
+
+MODELS_DIR = "saved_models"
+RESULTS_DIR = "results"

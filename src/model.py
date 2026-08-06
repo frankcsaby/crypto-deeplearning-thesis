@@ -22,8 +22,8 @@ class PositionalEncoding(nn.Module):
 
 class GPTStyleTimeSeriesDecoder(nn.Module):
     """
-    GPT-style Transformer network for time series prediction.
-    Uses a causal mask to prevent peeking into the future.
+    GPT-style (decoder-only, causal) Transformer network for time series
+    prediction. Uses a causal mask to prevent peeking into the future.
     """
     def __init__(self, input_dim=9, d_model=64, nhead=4, num_layers=2, dim_feedforward=128, dropout=0.1):
         super().__init__()
@@ -45,7 +45,7 @@ class GPTStyleTimeSeriesDecoder(nn.Module):
         x = self.pos_encoder(x)
         
         seq_len = src.size(1)
-        mask = nn.Transformer.generate_square_subsequent_mask(seq_len).to(src.device)
+        mask = nn.Transformer.generate_square_subsequent_mask(seq_len, device=src.device)
         
         output = self.transformer(x, mask=mask, is_causal=True)
         
